@@ -26,6 +26,7 @@ keys duplicated side effects in 15% of runs under the same conditions.
 
 - **Cancel**: `POST /runs/:id/cancel` stops a run cooperatively at its next loop iteration
 - **Reconciler**: workers re-enqueue `queued` runs that have no live job (for example, the API died after the insert)
+- **Retries and dead-letter**: failed attempts are retried with exponential backoff (2 s, then 4 s); a run that fails every attempt ends `dead` and keeps its checkpoints
 
 ## Stack
 
@@ -147,6 +148,7 @@ below.
 | `CHAOS_DISABLE_FENCING` | Control experiment only: removes the ownership check (command line only) |
 | `RECONCILER_INTERVAL_MS`, `RECONCILER_GRACE_MS` | How often the reconciler runs, and how old a `queued` run must be before it is re-enqueued (default 30000 each) |
 | `CHAOS_API_CRASH_AFTER_INSERT` | Test hook: the API kills itself after saving a run and before enqueueing it (command line only) |
+| `CHAOS_FAILURE_INJECTION` | Test hook: a task containing `[flaky:N]` or `[fail]` makes the LLM call at step 2 fail (set by the retry test) |
 
 ## Crash-recovery demo
 
@@ -193,6 +195,11 @@ Result of this test with the scripted LLM:
 - Tokens for an LLM call whose answer was lost in a crash are not counted, so `tokens_used`
   can undercount real spend.
 - A stale worker that was taken over may still spend LLM tokens before its writes are rejected.
+- Every error is retried up to 3 times. There is no distinction between transient errors (a rate
+  limit, a timeout) and permanent ones (bad input), so a permanent failure still uses all its attempts.
+- A job that exhausts BullMQ's stalled-job limit (for example, a worker that crashes on every
+  attempt) is not covered by the dead-letter test, and may leave its run in `running`. Not yet tested.
+- A `dead` run has to be inspected and re-submitted by hand; there is no automatic replay endpoint.
 
 ## Roadmap
 
@@ -202,7 +209,7 @@ Result of this test with the scripted LLM:
 - [x] Automated chaos test suite (random worker kills, verify exactly-once side effects)
 - [x] Zombie-worker test (event-loop freeze past lock expiry), with a fencing-disabled control
 - [x] Cancel endpoint and reconciler for orphaned queued runs
-- [ ] Retries and dead-letter handling (implemented, not yet tested)
+- [x] Retries with exponential backoff and dead-letter handling, tested with failure injection
 - [ ] Resource locks
 - [ ] Observability: per-run trace, cost tracking
 - [ ] Demo agent using a real model, and deployment
@@ -281,6 +288,25 @@ Step history and side effects stayed correct either way, because the unique cons
 Small sample (20 runs per mode). The scripted LLM is deterministic, so a zombie's duplicate
 step is identical to the real one. A zombie writing a *different* step, as a real model could,
 is not tested.
+
+### Retries and dead-letter handling
+
+`npm run chaos:retry` injects LLM failures at step 2 of a run, so steps 0 and 1 are already
+checkpointed, and checks what happens next. It runs two workers and 13 runs (API running):
+
+| Run type | Runs | Result |
+|---|---|---|
+| LLM fails on the first 2 attempts | 5 | all `succeeded` on attempt 3 |
+| LLM fails on every attempt | 5 | all `dead` after exactly 3 attempts, error recorded |
+| No failures (control) | 3 | all `succeeded` on attempt 1 |
+
+Also verified: retried runs have the full 7-step history, exact token accounting and one
+side effect, the same checks as the main suite. Dead runs keep their 2 checkpointed steps and
+have no side effects, and all 5 sit in the BullMQ failed set. The shortest wait observed before
+attempt 2 was 2112 ms and before attempt 3 was 3970 ms, matching the configured 2 s and 4 s
+exponential backoff. No run got a fourth attempt.
+
+The failure hook only fires when `CHAOS_FAILURE_INJECTION=1`, which the test harness sets.
 
 ### What the suite does not cover
 
