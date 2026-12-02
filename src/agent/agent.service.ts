@@ -5,7 +5,7 @@ import { Run } from '../runs/run.entity';
 import { Step } from '../steps/step.entity';
 import { TOOLS } from '../tools/tools';
 import { RunStateRepository } from './run-state.repository';
-import { maybeCrash, maybeFreeze } from './chaos';
+import { maybeCrash, maybeFailLlm, maybeFreeze } from './chaos';
 
 function pendingToolCalls(messages: Message[]): ToolCallRequest[] {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -30,6 +30,7 @@ export class AgentService {
   async run(runId: string, attempt: number): Promise<void> {
     const run = await this.state.getRun(runId);
     if (!run) throw new Error(`run ${runId} not found`);
+    const task = typeof run.input.task === 'string' ? run.input.task : '';
 
     // Replay: the steps table is the single source of truth for where we are.
     const steps = await this.state.getSteps(runId);
@@ -66,6 +67,7 @@ export class AgentService {
 
       // 4. ask the LLM, then checkpoint the answer
       const started = Date.now();
+      maybeFailLlm(task, stepIndex, attempt);
       const resp = await this.llm.generate(messages, specs);
       maybeFreeze('before_llm_save', stepIndex, attempt);
       tokensUsed = await this.state.saveStep(runId, attempt, {

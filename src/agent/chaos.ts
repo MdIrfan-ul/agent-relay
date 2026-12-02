@@ -45,3 +45,15 @@ export function maybeCrashApiAfterInsert(): void {
     process.kill(process.pid, 'SIGKILL');
   }
 }
+/**
+ * Test hook: makes the LLM call at step 2 throw, driven by a marker in the task text.
+ * [flaky:N] fails the first N attempts, [fail] fails every attempt.
+ * Does nothing unless CHAOS_FAILURE_INJECTION=1, so a user's task text can't trigger it by accident.
+ */
+export function maybeFailLlm(task: string, stepIndex: number, attempt: number): void {
+  if (process.env.CHAOS_FAILURE_INJECTION !== '1' || stepIndex !== 2) return;
+  const flaky = task.match(/\[flaky:(\d+)\]/);
+  if ((flaky && attempt <= Number(flaky[1])) || task.includes('[fail]')) {
+    throw new Error(`INJECTED LLM failure (step ${stepIndex}, attempt ${attempt})`);
+  }
+}
