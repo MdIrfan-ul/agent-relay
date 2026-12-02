@@ -16,21 +16,21 @@ are applied once as long as tools honor the idempotency key.
 - **Fenced writes**: a stale worker can't overwrite a run another worker now owns
 - **Idempotent submission**: `Idempotency-Key` header on `POST /runs`
 - **Limits**: per-run max steps and token budget
+- **Retries and dead-letter**: failed attempts are retried with exponential backoff (2 s, then 4 s); a run that fails every attempt ends `dead` and keeps its checkpoints
+- **Cancel**: `POST /runs/:id/cancel` stops a run cooperatively at its next loop iteration
+- **Reconciler**: workers re-enqueue `queued` runs that have no live job (for example, the API died after the insert)
+- **Run trace**: `GET /runs/:id/steps` returns every saved step with latency and token counts
 - **Provider-agnostic LLM layer**: a deterministic scripted client for tests, and any
   OpenAI-compatible API (Groq, Ollama, and others) for real models
-- **Chaos-tested**: an automated suite kills workers at random and verifies invariants in SQL
+- **Chaos-tested**: automated suites kill workers at random and verify invariants in SQL
 
 **Results at a glance:** in a 200-run chaos test with 177 worker deaths, all 200 runs completed
 with zero duplicate side effects and exact token accounting. A control run without idempotency
 keys duplicated side effects in 15% of runs under the same conditions.
 
-- **Cancel**: `POST /runs/:id/cancel` stops a run cooperatively at its next loop iteration
-- **Reconciler**: workers re-enqueue `queued` runs that have no live job (for example, the API died after the insert)
-- **Retries and dead-letter**: failed attempts are retried with exponential backoff (2 s, then 4 s); a run that fails every attempt ends `dead` and keeps its checkpoints
-
 ## Stack
 
-NestJS · TypeScript · BullMQ (Redis) · PostgreSQL · TypeORM
+NestJS · TypeScript · BullMQ (Redis) · PostgreSQL · TypeORM · Docker
 
 ## How it works
 
@@ -43,14 +43,17 @@ NestJS · TypeScript · BullMQ (Redis) · PostgreSQL · TypeORM
    "first stored result wins" instead.
 5. If a worker dies, BullMQ detects the stalled job, another worker takes it, and the
    loop continues from the last saved step.
-
-Redis handles delivery and scheduling. Postgres is the source of truth.
 6. Every worker also runs a reconciler that periodically finds `queued` runs older than a grace
    period with no live job and re-enqueues them. Enqueueing is idempotent (job id = run id).
 
+Redis handles delivery and scheduling. Postgres is the source of truth.
+
 ## Quickstart
 
-Requires Node 22.22.3 or newer and Docker. (Node 22.21.1 also works, with `npm install` engine warnings.)
+Requires Node 22.22.3 or newer and Docker. (Node 22.21.1 also works, with `npm install` engine
+warnings.) To run everything in containers instead, see "Run everything in Docker" below; that
+path needs only Docker.
+
 ```bash
 git clone https://github.com/MdIrfan-ul/agent-relay.git
 cd agent-relay
@@ -79,18 +82,19 @@ With the default scripted LLM the task text is ignored. Set `LLM_PROVIDER=openai
 
 ```bash
 cp .env.example .env
-SCRIPTED_LLM_DELAY_MS=3000 LLM_PROVIDER=scripted docker compose --profile app up   -d     # start the workers again
+docker compose --profile app up --build -d
 ```
-Repeat the `LLM_PROVIDER` and `SCRIPTED_LLM_DELAY_MS` settings on every `up -d`, because Compose
-recreates the containers with whatever values are in your shell or `.env` at that moment.
 
 This starts Postgres, Redis, a one-shot migration, the API on port 3000, and three workers
 (scripted LLM by default). Submit a run with the curl above.
 
-To watch crash recovery, slow the scripted LLM, hard-kill the workers mid-run, and start them again:
+To watch crash recovery, slow the scripted LLM, hard-kill the workers mid-run, and start them
+again. The `export` makes both `up -d` commands use the same settings, because Compose recreates
+containers with whatever values are set when it runs:
 
 ```bash
-SCRIPTED_LLM_DELAY_MS=3000 LLM_PROVIDER=scripted docker compose --profile app up -d
+export SCRIPTED_LLM_DELAY_MS=3000 LLM_PROVIDER=scripted
+docker compose --profile app up -d
 RUN_ID=$(curl -s -X POST http://localhost:3000/runs -H "Content-Type: application/json" \
   -d '{"agent":"demo","input":{"task":"kill demo [effect]"}}' | grep -o '"id":"[^"]*"' | cut -d'"' -f4)
 sleep 8
@@ -98,29 +102,32 @@ docker kill $(docker ps -q --filter "label=com.docker.compose.service=worker")
 docker compose --profile app up -d     # start the workers again
 sleep 40
 curl -s http://localhost:3000/runs/$RUN_ID/steps
+unset SCRIPTED_LLM_DELAY_MS LLM_PROVIDER
 ```
 
 After the restart, BullMQ notices the dead locks (about 10 to 20 seconds), another attempt picks up
 the run, and it finishes from its last saved step (`attempt` 2 or more, no gaps in the steps).
-Workers killed with `docker kill` are not restarted automatically in the setup I tested, so
-the second `up -d` plays the role of an orchestrator.
-Docker restarts the killed workers, BullMQ notices the dead locks, and the run finishes from its
-last saved step (`attempt` 2 or more, no gaps in the steps).
+In one run, the last step saved before the kill and the first step saved after the restart were
+19 seconds apart, including the time to restart the workers. Workers killed with `docker kill`
+are not restarted automatically in the setup I tested, so the second `up -d` plays the role of
+an orchestrator.
 
 The Compose file is for local demos: it publishes the database ports and uses a fixed
 password.
-### Run the chaos suite
+
+### Run the chaos suites
 
 Keep the API running (`npm run start:dev`), stop any other workers, then:
 
 ```bash
-npm run chaos
+npm run chaos          # random crashes, kills and freezes against many runs
+npm run chaos:retry    # injected LLM failures: retries, backoff, dead-letter
 ```
 
-Optional knobs: `CHAOS_RUNS`, `CHAOS_WORKERS`, `CHAOS_CRASH_RATE`, `CHAOS_KILL_INTERVAL_MS`,
-`CHAOS_TIMEOUT_MS`, `CHAOS_FREEZE_RATE`. Put them on the command line, not in `.env`, so
-a leftover setting can't silently change a run. The two control experiments are described
-below.
+Optional knobs for `npm run chaos`: `CHAOS_RUNS`, `CHAOS_WORKERS`, `CHAOS_CRASH_RATE`,
+`CHAOS_KILL_INTERVAL_MS`, `CHAOS_TIMEOUT_MS`, `CHAOS_FREEZE_RATE`. Put them on the command line,
+not in `.env`, so a leftover setting can't silently change a run. The two control experiments
+are described below.
 
 ## API
 
@@ -141,14 +148,14 @@ below.
 | `LLM_PROVIDER` | `scripted` (default, no network) or `openai-compat` |
 | `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | Used when `LLM_PROVIDER=openai-compat` |
 | `SCRIPTED_LLM_DELAY_MS` | Latency of each scripted LLM call (default 500) |
+| `RECONCILER_INTERVAL_MS`, `RECONCILER_GRACE_MS` | How often the reconciler runs, and how old a `queued` run must be before it is re-enqueued (default 30000 each) |
 | `CHAOS_KILL_AFTER_STEP` | Test hook: the worker kills itself after saving this step on its first attempt |
 | `CHAOS_CRASH_RATE`, `CHAOS_MAX_CRASH_ATTEMPTS` | Random crash chance per point, and the last attempt on which crashes can occur (default 3) |
 | `CHAOS_FREEZE_RATE`, `CHAOS_FREEZE_MS` | Zombie mode: chance that a first attempt freezes, and for how long (ms) |
+| `CHAOS_FAILURE_INJECTION` | Test hook: a task containing `[flaky:N]` or `[fail]` makes the LLM call at step 2 fail (set by the retry test) |
+| `CHAOS_API_CRASH_AFTER_INSERT` | Test hook: the API kills itself after saving a run and before enqueueing it (command line only) |
 | `CHAOS_NAIVE_EFFECTS` | Control experiment only: the tool ignores its idempotency key (command line only) |
 | `CHAOS_DISABLE_FENCING` | Control experiment only: removes the ownership check (command line only) |
-| `RECONCILER_INTERVAL_MS`, `RECONCILER_GRACE_MS` | How often the reconciler runs, and how old a `queued` run must be before it is re-enqueued (default 30000 each) |
-| `CHAOS_API_CRASH_AFTER_INSERT` | Test hook: the API kills itself after saving a run and before enqueueing it (command line only) |
-| `CHAOS_FAILURE_INJECTION` | Test hook: a task containing `[flaky:N]` or `[fail]` makes the LLM call at step 2 fail (set by the retry test) |
 
 ## Crash-recovery demo
 
@@ -191,10 +198,10 @@ Result of this test with the scripted LLM:
 - Cancel is cooperative: a worker in the middle of a step finishes that step (an LLM call or a
   tool call) before it notices, so a cancelled run can still spend tokens or run one more tool.
 - The cancel and reconciler paths were verified by hand, not by the automated chaos suite.
-  A reconciler for this is on the roadmap.
 - Tokens for an LLM call whose answer was lost in a crash are not counted, so `tokens_used`
   can undercount real spend.
 - A stale worker that was taken over may still spend LLM tokens before its writes are rejected.
+- `cost_usd` is not populated yet (it always reads `0.00000`); use the token counts.
 - Every error is retried up to 3 times. There is no distinction between transient errors (a rate
   limit, a timeout) and permanent ones (bad input), so a permanent failure still uses all its attempts.
 - A job that exhausts BullMQ's stalled-job limit (for example, a worker that crashes on every
@@ -210,9 +217,11 @@ Result of this test with the scripted LLM:
 - [x] Zombie-worker test (event-loop freeze past lock expiry), with a fencing-disabled control
 - [x] Cancel endpoint and reconciler for orphaned queued runs
 - [x] Retries with exponential backoff and dead-letter handling, tested with failure injection
+- [x] Run inspection: list runs and per-run step trace
+- [x] One-command Docker setup (API and three workers)
+- [ ] Cost tracking
 - [ ] Resource locks
-- [ ] Observability: per-run trace, cost tracking
-- [ ] Demo agent using a real model, and deployment
+- [ ] Demo agent using a real model, demo video, and deployment
 
 ## Chaos test results
 
@@ -308,11 +317,11 @@ exponential backoff. No run got a fourth attempt.
 
 The failure hook only fires when `CHAOS_FAILURE_INJECTION=1`, which the test harness sets.
 
-### What the suite does not cover
+### What the suites do not cover
 
-- It uses a scripted LLM, not a real model.
+- They use a scripted LLM, not a real model.
 - The zombie test uses 20 runs per mode and a deterministic LLM, so it can't show a stale worker
   forking a run's history with different content.
 - Redis and Postgres never restart or fail over.
 - In-process crashes stop after the third attempt of a run; external kills are not capped.
-- It runs on one machine at a scale of hundreds of runs. It's evidence, not proof.
+- They run on one machine at a scale of hundreds of runs. It's evidence, not proof.
