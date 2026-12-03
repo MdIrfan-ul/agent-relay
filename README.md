@@ -2,6 +2,10 @@
 
 Crash-proof runtime for AI agents.
 
+**Demo (about 90 seconds):** [hard-killing every worker mid-run and watching the run finish](https://youtu.be/wmGrHbZglVQ)
+
+[![Demo video](https://img.youtube.com/vi/VIDEO_ID/hqdefault.jpg)](https://youtu.be/VIDEO_ID)
+
 AI agents run multi-step tasks that can take minutes. If a worker crashes
 halfway, most systems lose the work or repeat actions (like sending an email
 twice). agent-relay checkpoints every step, so another worker resumes from the
@@ -219,9 +223,11 @@ Result of this test with the scripted LLM:
 - [x] Retries with exponential backoff and dead-letter handling, tested with failure injection
 - [x] Run inspection: list runs and per-run step trace
 - [x] One-command Docker setup (API and three workers)
+- [x] Demo video (hard-kill all workers mid-run, run resumes)
 - [ ] Cost tracking
 - [ ] Resource locks
-- [ ] Demo agent using a real model, demo video, and deployment
+- [ ] Demo agent using a real model
+- [ ] Deployment
 
 ## Chaos test results
 
