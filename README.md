@@ -4,7 +4,7 @@ Crash-proof runtime for AI agents.
 
 **Demo (about 90 seconds):** [hard-killing every worker mid-run and watching the run finish](https://youtu.be/wmGrHbZglVQ)
 
-[![Demo video](https://img.youtube.com/vi/VIDEO_ID/hqdefault.jpg)](https://youtu.be/VIDEO_ID)
+[![Demo video](https://img.youtube.com/vi/wmGrHbZglVQ/hqdefault.jpg)](https://youtu.be/wmGrHbZglVQ)
 
 AI agents run multi-step tasks that can take minutes. If a worker crashes
 halfway, most systems lose the work or repeat actions (like sending an email
